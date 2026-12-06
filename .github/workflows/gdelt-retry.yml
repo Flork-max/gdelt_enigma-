@@ -1,0 +1,68 @@
+name: GDELT cleaner (retry)
+
+# Tries again the rows that failed earlier (page could not be fetched, model
+# was unavailable, place was not matched). It reads them back from Supabase, so
+# it does not use BigQuery. Run it once by hand with "ignore_wait" ticked after
+# the gazetteer is updated, to re-check rows that were sent to review.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ignore_wait:
+        description: "Retry now, even if retry_after is in the future"
+        type: boolean
+        default: false
+      max_articles:
+        description: "Articles to try in this run"
+        default: "60"
+  schedule:
+    - cron: "23 */6 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gdelt-retry
+  cancel-in-progress: false
+
+jobs:
+  retry:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    env:
+      GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+      SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+      SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      MODEL_CHAIN: "groq:qwen/qwen3.8-27b,groq:openai/gpt-oss-20b,openrouter:openrouter/free"
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Retry earlier rows
+        run: |
+          python clean_gdelt.py \
+            --mode retry \
+            --gazetteer gazetteer.csv.gz \
+            --max-articles "${{ inputs.max_articles || '60' }}" \
+            ${{ inputs.ignore_wait && '--ignore-retry-wait' || '' }} \
+            --save-supabase
+
+      - name: Upload CSV results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gdelt-retry-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            cleaned.csv
+            review.csv
+          if-no-files-found: ignore

@@ -1,9 +1,9 @@
-name: GDELT cleaner
+name: GDELT cleaner (live)
 
 on:
   workflow_dispatch:
   schedule:
-    - cron: "17 */6 * * *"
+    - cron: "*/30 * * * *"
 
 permissions:
   contents: read
@@ -16,7 +16,7 @@ concurrency:
 jobs:
   clean:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 25
 
     env:
       GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
@@ -43,13 +43,15 @@ jobs:
           workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
           service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
-      - name: Fetch, clean, and save GDELT rows
+      - name: Fetch, clean, and save GDELT rows (newest first)
         run: |
+          python -m unittest -q
           python clean_gdelt.py \
+            --mode live \
             --bigquery-project "$GCP_PROJECT_ID" \
-            --gazetteer gazetteer.csv \
-            --lookback-days 3 \
-            --limit 15 \
+            --gazetteer gazetteer.csv.gz \
+            --lookback-days 2 \
+            --max-articles 60 \
             --max-bytes-billed 2000000000 \
             --save-supabase
 

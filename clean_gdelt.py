@@ -12,7 +12,7 @@ import xml.etree.ElementTree as ET
 
 from collections import Counter, defaultdict
 from contextlib import ExitStack
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from ipaddress import ip_address
 from pathlib import Path
 from typing import Literal
@@ -30,6 +30,9 @@ import trafilatura
 
 from pydantic import BaseModel, ValidationError
 from yarl import URL
+
+from gazetteer_match import Gazetteer
+from prefilter import has_conflict_terms
 
 
 # ============================================================
@@ -785,91 +788,16 @@ def normalize_text(text):
 def load_gazetteer(path):
 
     """
-    Expected CSV columns:
+    Load the gazetteer CSV (see tools/build_gazetteer.py).
 
-    name,latitude,longitude,aliases
+    Needed columns: name, latitude, longitude. Used when present:
+    province, district, tehsil, location_type, population, aliases
+    (aliases are separated by |).
 
-    aliases are separated by |.
-
-    Multiple matches are retained rather than guessed.
+    Returns a Gazetteer; gazetteer.resolve(place) gives a district.
     """
 
-    places = {}
-
-    with path.open(
-        newline="",
-        encoding="utf-8-sig"
-    ) as file:
-
-        reader = csv.DictReader(file)
-
-        if not reader.fieldnames or not {
-            "name",
-            "latitude",
-            "longitude",
-        }.issubset(reader.fieldnames):
-
-            raise ValueError(
-                "Gazetteer needs name, latitude, longitude columns"
-            )
-
-        for line_number, row in enumerate(
-            reader,
-            start=2
-        ):
-
-            name = normalize_text(row["name"])
-
-            if not name:
-                raise ValueError(
-                    f"Gazetteer line {line_number}: name is empty"
-                )
-
-            try:
-                latitude = float(row["latitude"])
-                longitude = float(row["longitude"])
-
-            except (TypeError, ValueError) as exc:
-
-                raise ValueError(
-                    f"Gazetteer line {line_number}: invalid coordinates"
-                ) from exc
-
-            if not (
-                math.isfinite(latitude)
-                and -90 <= latitude <= 90
-                and math.isfinite(longitude)
-                and -180 <= longitude <= 180
-            ):
-
-                raise ValueError(
-                    f"Gazetteer line {line_number}: coordinates out of range"
-                )
-
-            location = {
-                "name": name,
-                "latitude": latitude,
-                "longitude": longitude,
-            }
-
-            aliases = [
-                name,
-                *(row.get("aliases") or "").split("|"),
-            ]
-
-            for alias in aliases:
-
-                key = normalize_text(alias).casefold()
-
-                if key and location not in places.setdefault(
-                    key, []
-                ):
-                    places[key].append(location)
-
-    if not places:
-        raise ValueError("Gazetteer has no places")
-
-    return places
+    return Gazetteer.from_csv(path)
 
 
 # ============================================================
@@ -949,6 +877,12 @@ def clean_row(row, result, article, places):
         ),
 
         "location_resolution_status": "unresolved",
+
+        "province": None,
+        "district": None,
+        "tehsil": None,
+        "match_level": None,
+        "match_method": None,
     }
 
     if result.relevance == "out_of_scope":
@@ -974,21 +908,20 @@ def clean_row(row, result, article, places):
 
         return "review_location", base
 
-    matches = places.get(place.casefold(), [])
+    match = places.resolve(place)
 
-    if len(matches) == 0:
+    status = match["status"]
 
-        base["location_resolution_status"] = (
-            "not_in_gazetteer"
-        )
+    if status in {
+        "not_in_gazetteer",
+        "ambiguous",
+        "province_only",
+    }:
 
-        return "review_location", base
+        base["location_resolution_status"] = status
 
-    if len(matches) > 1:
-
-        base["location_resolution_status"] = (
-            "ambiguous"
-        )
+        if match.get("province"):
+            base["province"] = match["province"]
 
         return "review_location", base
 
@@ -1000,12 +933,21 @@ def clean_row(row, result, article, places):
 
         return "review_location", base
 
-    location = matches[0]
+    location = match["location"]
 
     base.update({
-        "reviewed_location": location["name"],
-        "latitude": location["latitude"],
-        "longitude": location["longitude"],
+        "reviewed_location": (
+            location.district
+            if match["level"] == "district"
+            else location.name
+        ),
+        "latitude": location.latitude,
+        "longitude": location.longitude,
+        "province": location.province,
+        "district": location.district,
+        "tehsil": location.tehsil,
+        "match_level": match["level"],
+        "match_method": match["method"],
         "location_resolution_status": "resolved",
     })
 
@@ -1051,13 +993,16 @@ def review_reason(
         if result.location_confidence == "low":
             return "low_location_confidence"
 
-        count = len(places.get(place.casefold(), []))
+        status_now = places.resolve(place)["status"]
 
-        if count == 0:
+        if status_now == "not_in_gazetteer":
             return "place_not_in_gazetteer"
 
-        if count > 1:
+        if status_now == "ambiguous":
             return "ambiguous_place"
+
+        if status_now == "province_only":
+            return "place_only_province"
 
         return "location_requires_review"
 
@@ -1106,6 +1051,7 @@ class ModelChain:
         self.client = client
         self.models = []
         self.cooldown = {}
+        self.rate_limits = {}
 
         for entry in chain.split(","):
 
@@ -1142,6 +1088,23 @@ class ModelChain:
             raise ValueError(
                 "Set an API key for at least one provider in MODEL_CHAIN."
             )
+
+    def note_rate_limits(self, label, response):
+
+        """
+        Remember the quota headers a provider sends back (Groq sends
+        x-ratelimit-*). The last values are printed at the end of a run so
+        the real daily limit can be read from the Actions log.
+        """
+
+        seen = {
+            name.removeprefix("x-ratelimit-"): value
+            for name, value in response.headers.items()
+            if name.lower().startswith("x-ratelimit-")
+        }
+
+        if seen:
+            self.rate_limits[label] = seen
 
     def classify(self, article):
 
@@ -1203,6 +1166,8 @@ class ModelChain:
                     )
 
                     status = response.status_code
+
+                    self.note_rate_limits(label, response)
 
                     if status == 200:
 
@@ -1298,21 +1263,90 @@ class ModelChain:
 
 
 # ============================================================
+# 11b. CHOOSING ROWS
+# ============================================================
+
+def select_rows(rows, limit, max_articles=None):
+
+    """
+    Without max_articles: the first `limit` rows (the old behaviour).
+
+    With max_articles: rows are taken in order until that many different
+    articles are chosen, plus every other row of those same articles. The
+    LLM is called once per article, so this is the number that costs quota;
+    one article often has ten GDELT rows.
+    """
+
+    if not max_articles:
+        return rows[:limit]
+
+    chosen_keys = set()
+    chosen = []
+
+    for row in rows:
+
+        url = row.get("article_url") or ""
+
+        key = (
+            canonical_url(url)
+            if url
+            else f"missing:{row.get('event_id')}"
+        )
+
+        if key not in chosen_keys:
+
+            if len(chosen_keys) >= max_articles:
+                continue
+
+            chosen_keys.add(key)
+
+        chosen.append(row)
+
+    return chosen
+
+
+# ============================================================
 # 12. BIGQUERY
 # ============================================================
+
+def query_window(args):
+
+    """
+    Return (start_date, end_date) as dates, end exclusive.
+
+    live      the last --lookback-days days up to and including today.
+    backfill  --start-date to --end-date (or start + --chunk-days).
+    """
+
+    today_end = (
+        datetime.now(timezone.utc).date()
+        + timedelta(days=1)
+    )
+
+    if args.mode == "backfill":
+
+        start = args.start_date
+
+        if args.database_cursor:
+            start = max(start, args.database_cursor)
+
+        end = start + timedelta(days=args.chunk_days)
+
+        if args.end_date:
+            end = min(end, args.end_date)
+
+        return start, min(end, today_end)
+
+    return today_end - timedelta(days=args.lookback_days), today_end
+
 
 def query_bigquery(args):
 
     from google.cloud import bigquery
 
-    until = (
-        datetime.now(timezone.utc).date()
-        + timedelta(days=1)
-    )
+    start, until = query_window(args)
 
-    start = until - timedelta(
-        days=args.lookback_days
-    )
+    direction = "ASC" if args.order == "asc" else "DESC"
 
     sql = """
 
@@ -1353,9 +1387,9 @@ def query_bigquery(args):
         ORDER BY DATEADDED DESC, SOURCEURL
     ) = 1
 
-    ORDER BY DATEADDED, GLOBALEVENTID
+    ORDER BY DATEADDED {direction}, GLOBALEVENTID {direction}
 
-    """
+    """.replace("{direction}", direction)
 
     config = bigquery.QueryJobConfig(
 
@@ -1469,6 +1503,121 @@ class Supabase:
 
         return skip
 
+    def backfill_cursor(self, start_date):
+
+        """
+        The newest event date that a backfill run has finished (kept or
+        discarded), minus one day as a safety margin. Backfill goes oldest
+        first, so everything before it is done apart from rows waiting for
+        a retry (the retry mode picks those up without BigQuery).
+        """
+
+        response = self.client.get(
+
+            self.url,
+
+            headers=self.headers,
+
+            params={
+
+                "select": "event_date:payload->>event_date",
+
+                "review_status": "in.(kept,discarded)",
+
+                "payload->>run_mode": "eq.backfill",
+
+                "payload->>event_date": f"gte.{start_date.isoformat()}",
+
+                "order": "payload->>event_date.desc",
+
+                "limit": "1",
+
+            },
+        )
+
+        response.raise_for_status()
+
+        data = response.json()
+
+        if not data or not data[0].get("event_date"):
+            return None
+
+        try:
+
+            return (
+                datetime.strptime(
+                    data[0]["event_date"], "%Y-%m-%d"
+                ).date()
+                - timedelta(days=1)
+            )
+
+        except ValueError:
+
+            return None
+
+    def retry_rows(self, statuses, limit, ignore_wait=False):
+
+        """
+        Rows saved earlier that are worth another try (a fetch failed, the
+        model failed, or the place could not be matched). They are rebuilt
+        from what was stored, so no BigQuery query is needed.
+        """
+
+        params = {
+
+            "select": "event_id,article_url,payload",
+
+            "review_status": f"in.({','.join(statuses)})",
+
+            "order": "updated_at.asc",
+
+            "limit": str(limit),
+
+        }
+
+        if not ignore_wait:
+            params["retry_after"] = "lt.now"
+
+        response = self.client.get(
+            self.url,
+            headers=self.headers,
+            params=params,
+        )
+
+        response.raise_for_status()
+
+        keep = (
+            "event_date",
+            "gdelt_added_at_utc",
+            "event_code",
+            "event_root_code",
+            "gdelt_location",
+            "gdelt_location_type",
+            "gdelt_latitude",
+            "gdelt_longitude",
+        )
+
+        rows = []
+
+        for record in response.json():
+
+            payload = record.get("payload") or {}
+
+            row = {
+                "event_id": str(record["event_id"]),
+                "article_url": record.get("article_url"),
+            }
+
+            row.update({
+                field: payload.get(field)
+                for field in keep
+                if field in payload
+            })
+
+            rows.append(row)
+
+        return rows
+
     def save(self, record):
 
         response = self.client.post(
@@ -1541,7 +1690,7 @@ def main():
     parser = argparse.ArgumentParser()
 
     source = parser.add_mutually_exclusive_group(
-        required=True
+        required=False
     )
 
     source.add_argument(
@@ -1591,17 +1740,116 @@ def main():
     )
 
     parser.add_argument(
+        "--mode",
+        choices=("live", "backfill", "retry"),
+        default="live",
+        help=(
+            "live: newest events of the last --lookback-days. "
+            "backfill: --start-date onward, oldest first, in "
+            "--chunk-days steps. retry: rows saved earlier in "
+            "Supabase that need another try (no BigQuery)."
+        ),
+    )
+
+    parser.add_argument(
+        "--order",
+        choices=("asc", "desc"),
+        help="default: desc for live, asc for backfill",
+    )
+
+    parser.add_argument(
+        "--max-articles",
+        type=int,
+        help=(
+            "Stop after this many different articles (one LLM call "
+            "each). Replaces --limit, which counts event rows."
+        ),
+    )
+
+    parser.add_argument(
+        "--start-date",
+        type=date.fromisoformat,
+        default=date(2025, 10, 1),
+        help="backfill: first UTC date (YYYY-MM-DD)",
+    )
+
+    parser.add_argument(
+        "--end-date",
+        type=date.fromisoformat,
+        help="backfill: last UTC date, exclusive",
+    )
+
+    parser.add_argument(
+        "--chunk-days",
+        type=int,
+        default=10,
+        help="backfill: days of BigQuery data scanned per run",
+    )
+
+    parser.add_argument(
+        "--resume-from-supabase",
+        action="store_true",
+        help="backfill: continue after the newest finished backfill day",
+    )
+
+    parser.add_argument(
+        "--retry-statuses",
+        default=(
+            "inaccessible,model_error,review_location,review_relevance"
+        ),
+    )
+
+    parser.add_argument(
+        "--ignore-retry-wait",
+        action="store_true",
+        help="retry: do not wait for retry_after",
+    )
+
+    parser.add_argument(
+        "--no-prefilter",
+        dest="prefilter",
+        action="store_false",
+        help="send every article to the LLM",
+    )
+
+    parser.add_argument(
+        "--max-model-errors-in-a-row",
+        type=int,
+        default=8,
+        help="stop the run when the model chain keeps failing",
+    )
+
+    parser.add_argument(
         "--save-supabase",
         action="store_true"
     )
 
     args = parser.parse_args()
 
+    args.database_cursor = None
+
+    if args.order is None:
+        args.order = "asc" if args.mode == "backfill" else "desc"
+
+    if args.mode == "retry":
+
+        if not args.save_supabase:
+            parser.error("--mode retry needs --save-supabase.")
+
+    elif not (args.input or args.bigquery_project):
+
+        parser.error(
+            "Give an input file or --bigquery-project."
+        )
+
     if min(
         args.limit,
         args.lookback_days,
+        args.chunk_days,
         args.max_bytes_billed
-    ) < 1:
+    ) < 1 or (
+        args.max_articles is not None and args.max_articles < 1
+    ):
 
         parser.error(
             "Limits and lookback must be positive."
@@ -1651,7 +1899,51 @@ def main():
                 else None
             )
 
-            if args.bigquery_project:
+            if args.mode == "retry":
+
+                rows = database.retry_rows(
+                    [
+                        status.strip()
+                        for status in args.retry_statuses.split(",")
+                        if status.strip()
+                    ],
+                    min(
+                        1000,
+                        (args.max_articles * 5)
+                        if args.max_articles
+                        else args.limit
+                    ),
+                    ignore_wait=args.ignore_retry_wait,
+                )
+
+            elif args.bigquery_project:
+
+                if (
+                    args.mode == "backfill"
+                    and args.resume_from_supabase
+                    and database
+                ):
+
+                    args.database_cursor = (
+                        database.backfill_cursor(args.start_date)
+                    )
+
+                window_start, window_end = query_window(args)
+
+                if window_start >= window_end:
+
+                    print(
+                        "Backfill window is empty "
+                        f"({window_start} to {window_end})."
+                    )
+
+                    return 0
+
+                print(
+                    f"Mode {args.mode}: BigQuery window "
+                    f"{window_start} to {window_end}, "
+                    f"order {args.order}."
+                )
 
                 rows = query_bigquery(args)
 
@@ -1692,7 +1984,7 @@ def main():
                     "and article URLs."
                 )
 
-            if database:
+            if database and args.mode != "retry":
 
                 skip = database.existing(
 
@@ -1716,7 +2008,7 @@ def main():
 
             parser.error(str(exc))
 
-        rows = rows[:args.limit]
+        rows = select_rows(rows, args.limit, args.max_articles)
 
         if not rows:
 
@@ -1776,6 +2068,10 @@ def main():
 
         failed_writes = 0
 
+        model_errors_in_a_row = 0
+
+        stopped_early = False
+
         # ----------------------------------------------------
         # CSV field definitions
         # ----------------------------------------------------
@@ -1790,6 +2086,11 @@ def main():
             "reviewed_location",
             "latitude",
             "longitude",
+            "province",
+            "district",
+            "tehsil",
+            "match_level",
+            "match_method",
             "location_resolution_status",
             "location_confidence",
 
@@ -1814,6 +2115,8 @@ def main():
 
             "provider",
             "model",
+
+            "run_mode",
 
             "duplicate_group_id",
             "duplicate_count",
@@ -1915,6 +2218,7 @@ def main():
                 if key not in {"article", "error"}
             })
             output["fetch_error"] = article_data.get("fetch_error", "")
+            output["run_mode"] = args.mode
 
             status = "inaccessible"
             reason = article_data["fetch_status"]
@@ -1925,7 +2229,26 @@ def main():
             # Classify the article
             # ------------------------------------------------
 
-            if article:
+            if (
+                article
+                and args.prefilter
+                and not has_conflict_terms(article)
+            ):
+
+                status = "discarded"
+                reason = "prefilter_no_conflict_terms"
+
+                output.update({
+                    "relevance": "out_of_scope",
+                    "incident_place": "",
+                    "location_evidence": "",
+                    "location_confidence": "low",
+                    "location_resolution_status": "not_applicable",
+                    "provider": "prefilter",
+                    "model": "keyword_gate",
+                })
+
+            elif article:
 
                 cache_key = row["duplicate_group_id"]
 
@@ -2007,6 +2330,11 @@ def main():
 
             counts[status] += 1
 
+            if status == "model_error":
+                model_errors_in_a_row += 1
+            else:
+                model_errors_in_a_row = 0
+
             # ------------------------------------------------
             # Save to Supabase
             # ------------------------------------------------
@@ -2081,6 +2409,21 @@ def main():
                         f"CSV retained."
                     )
 
+            if (
+                model_errors_in_a_row
+                >= args.max_model_errors_in_a_row
+            ):
+
+                stopped_early = True
+
+                print(
+                    f"Stopping: {model_errors_in_a_row} model "
+                    "failures in a row (quota or outage). "
+                    "Remaining rows stay for the next run."
+                )
+
+                break
+
         # ----------------------------------------------------
         # Final summary
         # ----------------------------------------------------
@@ -2105,6 +2448,19 @@ def main():
             print(f"{status}: {count}")
 
         print(f"Supabase write failures: {failed_writes}")
+
+        if stopped_early:
+            print("Run stopped early: model chain unavailable.")
+
+        for label, seen in models.rate_limits.items():
+
+            print(
+                f"Rate limits ({label}): "
+                + ", ".join(
+                    f"{name}={value}"
+                    for name, value in sorted(seen.items())
+                )
+            )
 
         print(f"Cleaned output: {args.output}")
 

@@ -1,0 +1,77 @@
+name: GDELT cleaner (backfill)
+
+# Works through older GDELT days, oldest first, a few articles per run, so the
+# free LLM quota is never exceeded. It remembers where it stopped (from
+# Supabase) and carries on. Set the repository variable BACKFILL_START
+# (YYYY-MM-DD) to change the first day; the default is 2025-10-01.
+
+on:
+  workflow_dispatch:
+    inputs:
+      max_articles:
+        description: "Articles to clean in this run"
+        default: "100"
+  schedule:
+    - cron: "37 */3 * * *"
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: gdelt-backfill
+  cancel-in-progress: false
+
+jobs:
+  backfill:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    env:
+      GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
+      SUPABASE_URL: ${{ vars.SUPABASE_URL }}
+      SUPABASE_KEY: ${{ secrets.SUPABASE_KEY }}
+      GROQ_API_KEY: ${{ secrets.GROQ_API_KEY }}
+      OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
+      MODEL_CHAIN: "groq:qwen/qwen3.8-27b,groq:openai/gpt-oss-20b,openrouter:openrouter/free"
+      BACKFILL_START: ${{ vars.BACKFILL_START || '2025-10-01' }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements.txt
+
+      - name: Authenticate to Google Cloud
+        uses: google-github-actions/auth@v3
+        with:
+          project_id: ${{ secrets.GCP_PROJECT_ID }}
+          workload_identity_provider: ${{ secrets.GCP_WIF_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Clean the next chunk of old events
+        run: |
+          python clean_gdelt.py \
+            --mode backfill \
+            --bigquery-project "$GCP_PROJECT_ID" \
+            --gazetteer gazetteer.csv.gz \
+            --start-date "$BACKFILL_START" \
+            --chunk-days 10 \
+            --resume-from-supabase \
+            --max-articles "${{ inputs.max_articles || '100' }}" \
+            --max-bytes-billed 2000000000 \
+            --save-supabase
+
+      - name: Upload CSV results
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: gdelt-backfill-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            cleaned.csv
+            review.csv
+          if-no-files-found: ignore
