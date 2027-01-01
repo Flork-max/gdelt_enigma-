@@ -38,6 +38,8 @@ $env:SUPABASE_KEY = Read-Host "Supabase server-side secret key"
 
 Filter the table by `review_status = 'kept'` for cleaned rows. Other rows carry their status and details in `payload`. Writes upsert by GDELT event ID. Runs skip earlier kept and discarded records and respect retry timestamps for pending rows. Model failures are eligible again after 15 minutes. Other review or access failures are eligible after six hours. A write error leaves the CSV row available for inspection and sets the program exit code to 1.
 
+A new event for an article that is already saved reuses that result, with no download or model call. A page that cannot be fetched, or a row that needs review, is tried at most 5 times. Model errors are not counted. `--ignore-retry-wait` tries such rows again. `slim_old_rows.sql` sets up a daily job that strips `inaccessible` and `discarded` rows older than 5 days down to the fields needed to avoid repeat work.
+
 ## Fetch new rows automatically
 
 Authenticate the account running the script with BigQuery Application Default Credentials. For a local trial with the Google Cloud CLI, run `gcloud auth application-default login`. Use a Google Cloud project allowed to run BigQuery jobs. For an unattended runner, configure its service identity or workload identity.

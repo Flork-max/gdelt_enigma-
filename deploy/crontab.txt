@@ -1,0 +1,9 @@
+# Times are UTC (the server default). Install with:
+#   crontab ~/gdelt-cleaner-amna/deploy/crontab.txt
+RUN=/home/ubuntu/gdelt-cleaner-amna/deploy/run.sh
+LOG=/home/ubuntu/logs
+
+7 * * * *          bash $RUN rss      >> $LOG/rss-$(date +\%Y-\%m).log 2>&1
+*/30 * * * *       bash $RUN live     >> $LOG/live-$(date +\%Y-\%m).log 2>&1
+37 */3 * * *       bash $RUN backfill >> $LOG/backfill-$(date +\%Y-\%m).log 2>&1
+23 */6 * * *       bash $RUN retry    >> $LOG/retry-$(date +\%Y-\%m).log 2>&1

@@ -32,3 +32,7 @@ drop trigger if exists preserve_terminal_gdelt_result on public.gdelt_cleaner_re
 create trigger preserve_terminal_gdelt_result
 before update on public.gdelt_cleaner_results
 for each row execute function public.preserve_terminal_gdelt_result();
+
+-- Speeds up the lookup of earlier results for the same article.
+create index if not exists gdelt_cleaner_results_article_idx
+    on public.gdelt_cleaner_results ((payload->>'duplicate_group_id'));

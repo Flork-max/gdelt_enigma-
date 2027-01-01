@@ -272,6 +272,106 @@ def annotate_duplicates(rows):
     return rows
 
 
+def article_group_id(url):
+    return duplicate_hash(canonical_url(url))
+
+
+# Fields that belong to one GDELT event, not to the article.
+EVENT_FIELDS = {
+    "event_id", "event_date", "gdelt_added_at_utc", "event_code",
+    "event_root_code", "gdelt_location", "gdelt_location_type",
+    "gdelt_latitude", "gdelt_longitude", "article_url", "run_mode",
+    "duplicate_group_id", "duplicate_count", "duplicate_of",
+    "is_duplicate_article",
+}
+
+TERMINAL_STATUSES = ("kept", "discarded")
+
+# Fetch or review attempts before an article is left alone. Model errors
+# are not counted: they usually mean the provider is down or out of quota.
+MAX_ATTEMPTS = 5
+NEVER_RETRY = "9999-01-01T00:00:00+00:00"
+
+
+def parse_time(value):
+    try:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (AttributeError, ValueError):
+        return None
+
+
+def reuse_saved_results(rows, saved, mode, ignore_wait=False):
+    """
+    Check each row against what is already saved for the same article.
+
+    saved maps an article group id to its Supabase records.
+
+    Returns (rows that still need processing, records to save as they are).
+    A finished article, or one still waiting for its retry time, is copied
+    to the new event without a download or a model call. Other rows carry
+    on, with the number of attempts already made.
+    """
+
+    now = datetime.now(timezone.utc)
+    remaining, copies = [], []
+
+    for row in rows:
+
+        url = row.get("article_url") or ""
+        group = article_group_id(url) if url else ""
+        records = saved.get(group, [])
+
+        source = next(
+            (r for r in records if r["review_status"] in TERMINAL_STATUSES),
+            None,
+        )
+
+        if source is None and not ignore_wait:
+            waiting = [
+                r for r in records
+                if (parse_time(r.get("retry_after")) or now) > now
+            ]
+            if waiting:
+                source = max(
+                    waiting, key=lambda r: parse_time(r["retry_after"])
+                )
+
+        if source is None:
+            attempts = max(
+                (int((r.get("payload") or {}).get("attempts") or 0)
+                 for r in records),
+                default=0,
+            )
+            remaining.append({**row, "attempts": attempts})
+            continue
+
+        payload = {
+            key: value
+            for key, value in (source.get("payload") or {}).items()
+            if key not in EVENT_FIELDS
+        }
+        event = prepare_row(row)
+        output = {
+            **event,
+            **payload,
+            "duplicate_group_id": group,
+            "run_mode": mode,
+        }
+        copies.append({
+            "event_id": str(row["event_id"]),
+            "review_status": source["review_status"],
+            "retry_after": source.get("retry_after"),
+            "updated_at": now.isoformat(),
+            "article_url": url,
+            "gdelt_location": row.get("gdelt_location"),
+            "latitude": output.get("latitude"),
+            "longitude": output.get("longitude"),
+            "payload": output,
+        })
+
+    return remaining, copies
+
+
 # ============================================================
 # 4. URL SAFETY
 # ============================================================
@@ -1503,6 +1603,48 @@ class Supabase:
 
         return skip
 
+    def article_records(self, group_ids):
+        """Every saved record of these articles, keyed by group id."""
+
+        saved = defaultdict(list)
+
+        # Small batches and paging: one article can have many event rows
+        # and Supabase returns at most 1000 rows per request.
+        for start in range(0, len(group_ids), 25):
+
+            batch = group_ids[start:start + 25]
+            offset = 0
+
+            while True:
+
+                response = self.client.get(
+                    self.url,
+                    headers=self.headers,
+                    params={
+                        "select": "review_status,retry_after,payload",
+                        "payload->>duplicate_group_id": (
+                            f"in.({','.join(batch)})"
+                        ),
+                        "order": "event_id.asc",
+                        "limit": "1000",
+                        "offset": str(offset),
+                    },
+                )
+
+                response.raise_for_status()
+                page = response.json()
+
+                for record in page:
+                    group = record["payload"]["duplicate_group_id"]
+                    saved[group].append(record)
+
+                if len(page) < 1000:
+                    break
+
+                offset += len(page)
+
+        return saved
+
     def backfill_cursor(self, start_date):
 
         """
@@ -2000,6 +2142,25 @@ def main():
                     if str(row["event_id"]) not in skip
                 ]
 
+            copies = []
+
+            if database:
+
+                saved = database.article_records(
+                    list(dict.fromkeys(
+                        article_group_id(row["article_url"])
+                        for row in rows
+                        if row.get("article_url")
+                    ))
+                )
+
+                rows, copies = reuse_saved_results(
+                    rows,
+                    saved,
+                    args.mode,
+                    ignore_wait=args.ignore_retry_wait,
+                )
+
         except (
             OSError,
             ValueError,
@@ -2008,12 +2169,30 @@ def main():
 
             parser.error(str(exc))
 
+        copy_failures = 0
+
+        for record in copies:
+
+            try:
+                database.save(record)
+
+            except httpx.HTTPError:
+                copy_failures += 1
+
+        if copies:
+
+            print(
+                f"Reused earlier results for {len(copies) - copy_failures} "
+                f"rows (no download, no model call). "
+                f"Write failures: {copy_failures}"
+            )
+
         rows = select_rows(rows, args.limit, args.max_articles)
 
         if not rows:
 
             print("No eligible rows to process.")
-            return 0
+            return 1 if copy_failures else 0
 
         # ----------------------------------------------------
         # Prepare original GDELT fields
@@ -2066,7 +2245,7 @@ def main():
 
         counts = Counter()
 
-        failed_writes = 0
+        failed_writes = copy_failures
 
         model_errors_in_a_row = 0
 
@@ -2225,6 +2404,9 @@ def main():
 
             result = None
 
+            # None: the model was not called for this row.
+            model_call_failed = None
+
             # ------------------------------------------------
             # Classify the article
             # ------------------------------------------------
@@ -2263,6 +2445,10 @@ def main():
                     except RuntimeError as exc:
 
                         cache[cache_key] = str(exc)
+
+                    model_call_failed = isinstance(
+                        cache[cache_key], str
+                    )
 
                 classification = cache[cache_key]
 
@@ -2330,9 +2516,10 @@ def main():
 
             counts[status] += 1
 
-            if status == "model_error":
+            # Counted per model call (one per article), not per row.
+            if model_call_failed is True:
                 model_errors_in_a_row += 1
-            else:
+            elif model_call_failed is False:
                 model_errors_in_a_row = 0
 
             # ------------------------------------------------
@@ -2348,12 +2535,25 @@ def main():
 
                 retry_after = None
 
+                attempts = int(row.get("attempts") or 0)
+
+                if status == "inaccessible" or status.startswith("review_"):
+                    attempts += 1
+
+                output["attempts"] = attempts
+
                 if delay is not None:
 
                     retry_after = (
                         datetime.now(timezone.utc)
                         + timedelta(minutes=delay)
                     ).isoformat()
+
+                    if (
+                        status != "model_error"
+                        and attempts >= MAX_ATTEMPTS
+                    ):
+                        retry_after = NEVER_RETRY
 
                 record = {
 
